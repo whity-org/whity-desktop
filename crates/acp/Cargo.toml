@@ -1,0 +1,19 @@
+[package]
+name = "whity-acp"
+version = "0.1.0"
+description = "Whity Desktop's client for the Agent Client Protocol: launches an agent such as Claude Code, Codex or Antigravity through its ACP adapter, hands it Whity's MCP server and nothing else, and relays its session updates and permission requests to the app (ADR 0002, decision 1)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Zed's official Rust library for the protocol: the schema and the JSON-RPC
+# plumbing, so a protocol change arrives as a dependency bump.
+agent-client-protocol = { version = "5", features = ["process"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

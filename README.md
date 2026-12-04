@@ -32,6 +32,21 @@ against the keys pinned in the app first. With no key pinned nothing installs
 and the row says so. Runs after connecting, at every start, and on Sync
 plugins; the PHP host reloads when anything changed.
 
+## Agents through one protocol
+
+Agents speak the Agent Client Protocol (ADR 0002, decision 1): `crates/acp`,
+on Zed's official `agent-client-protocol` library, launches an agent's ACP
+adapter as a subprocess (Claude Code through `claude-agent-acp`, Codex through
+`codex-acp`, Antigravity through `agy acp`, any registry agent after them),
+hands it Whity's MCP server and nothing else at `session/new`, and turns what
+comes back into events the app shows: the agent's words and thinking, tool
+calls and their updates, plans, and a permission request that waits for the
+person's answer. Prompts, cancel and the answer go back in as commands. The
+agent's own sign-in and bill stay its own. Tested in process against a fake
+agent over the library's channel transport (`crates/acp/tests/session.rs`).
+The app does not use it yet; wiring the three agents in and retiring the
+per-tool stream parsers is the next step.
+
 ## Plugin data in two places
 
 A plugin that names its syncable resources (SDK 1.173,
