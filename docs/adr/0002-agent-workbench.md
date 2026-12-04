@@ -1,8 +1,7 @@
 # ADR 0002: Whity Desktop as the agent workbench
 
-Status: proposed, written 2026-12-04, waiting for the owner's answers (section
-"Decisions for the owner"). Extends ADR 0001, whose nine build steps are all
-merged. Nothing here is built until the owner answers.
+Status: accepted by the owner on 2026-12-04 ("Approve all six"), written
+2026-12-04. Extends ADR 0001, whose nine build steps are all merged.
 
 ## Context
 
