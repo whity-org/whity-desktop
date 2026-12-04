@@ -22,6 +22,7 @@ whity-php-host = { path = "../crates/php-host" }
 whity-drivers = { path = "../crates/drivers" }
 whity-plugins = { path = "../crates/plugins" }
 whity-sync = { path = "../crates/sync" }
+whity-acp = { path = "../crates/acp" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"

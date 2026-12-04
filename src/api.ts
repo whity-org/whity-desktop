@@ -1,4 +1,5 @@
-import { Channel, invoke } from "@tauri-apps/api/core"
+import { invoke } from "@tauri-apps/api/core"
+import { listen } from "@tauri-apps/api/event"
 
 /**
  * The webview's whole view of the native side. Tokens never cross this line:
@@ -54,23 +55,60 @@ export const connectTool = (tool: string, connection: string, approvedHash: stri
 export const disconnectTool = (tool: string, connection: string) => invoke<void>("disconnect_tool", { tool, connection })
 export const restoreTool = (tool: string, connection: string) => invoke<void>("restore_tool", { tool, connection })
 
-/** A tool on this computer that can answer a chat. */
-export interface Engine {
+/** An agent this computer knows: one of the three built in, or a registry entry. */
+export interface AgentInfo {
   id: string
   name: string
+  /** Whether this computer can start it now. */
+  available: boolean
+  /** How it would start, in words, when available. */
+  via: string | null
+  /** What to install when it is not available: a command or an address. */
+  install: string | null
+  source: "known" | "registry"
 }
 
-/** What arrives during a chat turn. Engine session ids stay on the native side. */
-export type ChatEvent = { kind: "text"; text: string } | { kind: "tool"; name: string } | { kind: "error"; message: string }
-
-export const listEngines = () => invoke<Engine[]>("list_engines")
-export const sendChat = (engine: string, connection: string, message: string, onUpdate: (event: ChatEvent) => void) => {
-  const onEvent = new Channel<ChatEvent>()
-  onEvent.onmessage = onUpdate
-  return invoke<void>("send_chat", { engine, connection, message, onEvent })
+export interface PermissionOption {
+  id: string
+  name: string
+  kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" | "other"
 }
-export const stopChat = () => invoke<void>("stop_chat")
-export const newChat = () => invoke<void>("new_chat")
+
+export type ToolContent =
+  | { kind: "text"; text: string }
+  | { kind: "diff"; path: string; oldText: string | null; newText: string }
+  | { kind: "other" }
+
+/** What an agent session says, as Rust relays it (crates/acp), plus this app's own notices. */
+export type AgentEvent =
+  | { kind: "ready"; sessionId: string; agent: string | null }
+  | { kind: "needsSignIn"; methods: string[] }
+  | { kind: "text"; text: string }
+  | { kind: "thought"; text: string }
+  | { kind: "toolCall"; id: string; title: string; toolKind: string; status: string; name: string | null; input: unknown }
+  | { kind: "toolCallUpdate"; id: string; status: string | null; title: string | null; content: ToolContent[]; output: unknown }
+  | { kind: "plan"; entries: { content: string; status: string }[] }
+  | { kind: "mode"; mode: string }
+  | { kind: "permission"; requestId: number; toolCallId: string; title: string | null; toolKind: string | null; input: unknown; options: PermissionOption[] }
+  | { kind: "stopped"; reason: string }
+  | { kind: "failed"; message: string }
+  | { kind: "closed" }
+  | { kind: "refused"; toolCallId: string; title: string | null }
+
+export interface AgentEnvelope {
+  session: string
+  event: AgentEvent
+}
+
+export const listAgents = () => invoke<AgentInfo[]>("list_agents")
+export const startAgentSession = (agent: string, connection: string) => invoke<string>("start_agent_session", { agent, connection })
+export const agentPrompt = (session: string, text: string) => invoke<void>("agent_prompt", { session, text })
+export const agentCancel = (session: string) => invoke<void>("agent_cancel", { session })
+export const agentAnswer = (session: string, requestId: number, optionId: string | null) =>
+  invoke<void>("agent_answer", { session, requestId, optionId })
+export const closeAgentSession = (session: string) => invoke<void>("close_agent_session", { session })
+/** Every session's events; the caller keeps the ones for its session. Returns the unlisten function. */
+export const onAgentEvent = (handler: (envelope: AgentEnvelope) => void) => listen<AgentEnvelope>("agent:event", (e) => handler(e.payload))
 export const openApprovals = (connection: string) => invoke<void>("open_approvals", { connection })
 
 /** An agent the person has granted in a workspace. */

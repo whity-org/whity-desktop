@@ -145,6 +145,7 @@ fn start(needs_sign_in: bool) -> Harness {
         transport,
         PathBuf::from("/work"),
         vec![server.mcp_server()],
+        Some("Use whity tools.".to_string()),
         event_tx,
         command_rx,
     ));

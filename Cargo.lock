@@ -5796,6 +5796,7 @@ dependencies = [
  "tiny_http",
  "tokio",
  "url",
+ "whity-acp",
  "whity-drivers",
  "whity-php-host",
  "whity-plugins",

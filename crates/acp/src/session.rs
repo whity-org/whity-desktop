@@ -12,8 +12,8 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, Implementation, InitializeRequest, McpServer,
     NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallContent, ToolCallStatus,
-    ToolKind,
+    SessionNotification, SessionUpdate, StopReason, SystemPrompt, TextContent, ToolCallContent,
+    ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client, ConnectTo, ErrorCode};
@@ -137,6 +137,7 @@ pub async fn run(
     agent: impl ConnectTo<Client> + 'static,
     cwd: PathBuf,
     servers: Vec<McpServer>,
+    system_prompt: Option<String>,
     events: mpsc::UnboundedSender<Event>,
     mut commands: mpsc::Receiver<Command>,
 ) -> Result<(), String> {
@@ -208,8 +209,16 @@ pub async fn run(
                 )
                 .block_task()
                 .await?;
+            // The briefing is appended to the agent's own; an agent that takes
+            // none (ACP v1 leaves it optional) simply works without it.
+            let prompt = system_prompt
+                .map(|text| SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(text))]));
             let session = match cx
-                .send_request(NewSessionRequest::new(cwd).mcp_servers(servers))
+                .send_request(
+                    NewSessionRequest::new(cwd)
+                        .mcp_servers(servers)
+                        .system_prompt(prompt),
+                )
                 .block_task()
                 .await
             {
