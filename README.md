@@ -13,7 +13,7 @@ Where it is going: [ADR 0001, Whity Desktop foundations](docs/adr/0001-whity-des
 
 - **A local bridge for tools that can't sign in themselves.** Windsurf and Claude Desktop run `whity-agent mcp --connection <id>`, a stdio MCP server that relays to your workspace. Their config holds that command and nothing secret; the sign-in stays in the keychain (`src-tauri/src/bridge.rs`).
 
-- **Chat with your workspace.** Runs Claude Code or Codex headless on your own account with them, connected through the bridge, with Whity's tools and nothing else: no files, no shell, none of your other MCP servers, hooks or plugins (`src-tauri/src/chat.rs`). Your words go over stdin, and tokens stay out of it. The tool keeps its own session files as it always does; Whity Agent doesn't save the conversation.
+- **Chat with your workspace.** Through an agent you already have, with your own account: Claude Code, Codex or Antigravity, each started through its official Agent Client Protocol adapter, with Whity's tools attached and nothing else of this computer meant for it (`src-tauri/src/agents.rs`, `crates/acp`). The agent asks before using one of Whity's tools and the person answers in the chat; anything else it wants to run here is refused on the spot. The conversation lives while the window does; threads with history come next.
 
 - **Act as one of your agents.** Agents you've granted appear under their workspace. Signing in as one adds a connection to `/mcp/agents/<slug>`, which the chat and the tools can use in place of you. The server enforces that agent's grant.
 
@@ -44,8 +44,15 @@ calls and their updates, plans, and a permission request that waits for the
 person's answer. Prompts, cancel and the answer go back in as commands. The
 agent's own sign-in and bill stay its own. Tested in process against a fake
 agent over the library's channel transport (`crates/acp/tests/session.rs`).
-The app does not use it yet; wiring the three agents in and retiring the
-per-tool stream parsers is the next step.
+The app starts the three agents through it (`src-tauri/src/agents.rs`): the
+adapter already on PATH is preferred, `npx` is the fallback for the two npm
+adapters, and the catalogue says what to install when neither is there. The
+ACP registry (`cdn.agentclientprotocol.com`) is cached once a day and its
+`npx` and `uvx` entries can be started too; binary entries are listed with
+their address for the person to install. Each session runs in an empty
+folder of its own, and a permission request for anything but a Whity tool is
+refused on the spot and said so in the thread; the per-agent, per-tool
+Off / Ask first / Allowed screen is a later step.
 
 ## Plugin data in two places
 

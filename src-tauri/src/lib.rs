@@ -2,8 +2,8 @@
 //! network request, token, keychain entry, file write and tool command stays
 //! in Rust. No command takes a file path or a command line from the webview.
 
+mod agents;
 mod bridge;
-mod chat;
 mod config_writer;
 mod connections;
 mod desktop;
@@ -18,15 +18,11 @@ mod sync;
 mod tools;
 mod updates;
 
-use chat::{BridgeCommand, ChatEvent, Engine};
 use connections::{ConnectionView, Connections};
 use linking::{Linker, Proposal, ToolView};
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::Duration;
 use store::{OsKeychain, StateFile};
-use tauri::ipc::Channel;
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_deep_link::DeepLinkExt as _;
@@ -445,48 +441,28 @@ fn add_usual_dirs_to_path() {
     }
 }
 
-/// The chat's running turn and conversations. Engine session ids stay here: the
-/// webview never sees them or chooses which to resume.
-struct ChatState {
-    dir: PathBuf,
-    running: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    sessions: Mutex<HashMap<(String, String), String>>,
-}
-
-#[derive(serde::Serialize)]
-struct EngineView {
-    id: &'static str,
-    name: &'static str,
-}
-
-/// The tools on this computer that can answer a chat.
+/// The agents this computer can start: the three built in and the registry.
 #[tauri::command]
-fn list_engines(linker: tauri::State<'_, Linker>) -> Vec<EngineView> {
-    Engine::ALL
-        .into_iter()
-        .filter(|e| e.locate(&linker.env).is_some())
-        .map(|e| EngineView {
-            id: e.id(),
-            name: e.name(),
-        })
-        .collect()
+fn list_agents(
+    app: tauri::AppHandle,
+    linker: tauri::State<'_, Linker>,
+) -> Result<Vec<whity_acp::AgentInfo>, String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(agents::list(&linker.env, &data))
 }
 
-/// One turn of the chat, its answer arriving on `on_event`. One at a time.
+/// Start a conversation with an agent about a workspace. The agent runs as a
+/// subprocess with Whity's server as its only MCP server; its words arrive as
+/// `agent:event` with the id returned here.
 #[tauri::command]
-async fn send_chat(
+fn start_agent_session(
+    app: tauri::AppHandle,
     connections: tauri::State<'_, Connections>,
     linker: tauri::State<'_, Linker>,
-    chat: tauri::State<'_, ChatState>,
-    engine: String,
+    sessions: tauri::State<'_, agents::Sessions>,
+    agent: String,
     connection: String,
-    message: String,
-    on_event: Channel<ChatEvent>,
-) -> Result<(), String> {
-    let kind = Engine::from_id(&engine).ok_or("unknown tool")?;
-    let program = kind
-        .locate(&linker.env)
-        .ok_or("that tool isn't on this computer")?;
+) -> Result<String, String> {
     let (_, _, persisted) = connections
         .workspace(&connection)
         .ok_or("not signed in to that workspace")?;
@@ -495,46 +471,68 @@ async fn send_chat(
     }
     let executable = linker
         .executable
-        .as_ref()
-        .ok_or("can't find Whity Agent's own program")?;
-    let bridge = BridgeCommand {
-        program: executable.display().to_string(),
-        connection: connection.clone(),
+        .clone()
+        .ok_or("can't find Whity Desktop's own program")?;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let launch = agents::launch_for(&agent, &linker.env, &data)?;
+    let server = whity_acp::WhityServer {
+        command: executable,
+        args: vec!["mcp".into(), "--connection".into(), connection],
     };
+    agents::start(
+        &app,
+        &sessions,
+        launch,
+        server,
+        &data.join("agents").join("sessions"),
+    )
+}
 
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    {
-        let mut running = chat.running.lock().unwrap();
-        if running.is_some() {
-            return Err("a reply is still coming".into());
-        }
-        *running = Some(stop);
-    }
-    let key = (engine, connection);
-    let session = chat.sessions.lock().unwrap().get(&key).cloned();
-    let result = async {
-        let turn = chat::prepare_turn(kind, &bridge, &chat.dir, session.as_deref(), &message)?;
-        chat::run_program(
-            &program,
-            &turn.args,
-            &chat.dir,
-            turn.input,
-            chat::parser(kind),
-            |event| match event {
-                ChatEvent::Session { id } => {
-                    chat.sessions.lock().unwrap().insert(key.clone(), id);
-                }
-                event => {
-                    let _ = on_event.send(event);
-                }
-            },
-            stopped,
-        )
-        .await
-    }
-    .await;
-    chat.running.lock().unwrap().take();
-    result
+/// The person's words for the next turn.
+#[tauri::command]
+async fn agent_prompt(
+    sessions: tauri::State<'_, agents::Sessions>,
+    session: String,
+    text: String,
+) -> Result<(), String> {
+    agents::send(&sessions, &session, whity_acp::Command::Prompt(text)).await
+}
+
+/// Stop the running turn.
+#[tauri::command]
+async fn agent_cancel(
+    sessions: tauri::State<'_, agents::Sessions>,
+    session: String,
+) -> Result<(), String> {
+    agents::send(&sessions, &session, whity_acp::Command::Cancel).await
+}
+
+/// The person's answer to a permission request: an option, or none to refuse.
+#[tauri::command]
+async fn agent_answer(
+    sessions: tauri::State<'_, agents::Sessions>,
+    session: String,
+    request_id: u64,
+    option_id: Option<String>,
+) -> Result<(), String> {
+    agents::send(
+        &sessions,
+        &session,
+        whity_acp::Command::Answer {
+            request_id,
+            option_id,
+        },
+    )
+    .await
+}
+
+/// End the conversation and let the agent go.
+#[tauri::command]
+async fn close_agent_session(
+    sessions: tauri::State<'_, agents::Sessions>,
+    session: String,
+) -> Result<(), String> {
+    agents::send(&sessions, &session, whity_acp::Command::Close).await
 }
 
 /// Look for a newer version and download it, returning its version when it's ready.
@@ -570,19 +568,6 @@ fn install_update(
     pending: tauri::State<'_, updates::PendingUpdate>,
 ) -> Result<(), String> {
     updates::install(&app, &pending)
-}
-
-#[tauri::command]
-fn stop_chat(chat: tauri::State<'_, ChatState>) {
-    if let Some(stop) = chat.running.lock().unwrap().take() {
-        let _ = stop.send(());
-    }
-}
-
-/// Forget the conversations, so the next message starts a new one.
-#[tauri::command]
-fn new_chat(chat: tauri::State<'_, ChatState>) {
-    chat.sessions.lock().unwrap().clear();
 }
 
 /// A workspace address a `whity-agent://` link brought, once.
@@ -719,10 +704,12 @@ pub fn run() {
                 command_timeout: Duration::from_secs(60),
                 executable: own_executable(),
             });
-            app.manage(ChatState {
-                dir: app.path().app_data_dir()?.join("chat"),
-                running: Mutex::new(None),
-                sessions: Mutex::new(HashMap::new()),
+            app.manage(agents::Sessions::default());
+            // The ACP registry is refreshed once a day, so the list of agents
+            // beyond the three built in stays current.
+            let registry_dir = app.path().app_data_dir()?;
+            tauri::async_runtime::spawn(async move {
+                agents::refresh_registry(&registry_dir).await;
             });
             app.manage(php::start(app.handle()));
             app.manage(plugins::SyncReports::default());
@@ -765,7 +752,12 @@ pub fn run() {
             list_connections,
             list_granted_agents,
             sign_in_agent,
-            list_engines,
+            list_agents,
+            start_agent_session,
+            agent_prompt,
+            agent_cancel,
+            agent_answer,
+            close_agent_session,
             take_connect_link,
             set_tray_labels,
             get_start_at_login,
@@ -774,9 +766,6 @@ pub fn run() {
             install_update,
             get_update_channel,
             set_update_channel,
-            send_chat,
-            stop_chat,
-            new_chat,
             open_approvals,
             sign_in,
             sign_out,

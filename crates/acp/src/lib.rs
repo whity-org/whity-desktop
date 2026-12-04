@@ -19,8 +19,11 @@
 //! never here: this crate carries the question and the answer and nothing
 //! else. The agent's own sign-in and bill stay its own.
 
+pub mod catalog;
+pub mod registry;
 pub mod session;
 
+pub use catalog::{AgentInfo, Locate};
 pub use session::{run, Command, Event, PermissionOptionView, PlanEntryView, ToolContentView};
 
 use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
