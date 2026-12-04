@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, Implementation, InitializeRequest, McpServer,
-    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    CancelNotification, ContentBlock, Implementation, InitializeRequest, LoadSessionRequest,
+    McpServer, NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     SessionNotification, SessionUpdate, StopReason, SystemPrompt, TextContent, ToolCallContent,
     ToolCallStatus, ToolKind,
@@ -25,11 +25,13 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum Event {
-    /// The agent is up and the session exists.
+    /// The agent is up and the session exists. When `resumed`, the agent
+    /// replayed the earlier conversation as updates before this.
     Ready {
         session_id: String,
         /// The agent's own name and version, when it says.
         agent: Option<String>,
+        resumed: bool,
     },
     /// The agent wants the person to sign in to it first, in its own way;
     /// `methods` are the agent's words for how.
@@ -138,6 +140,7 @@ pub async fn run(
     cwd: PathBuf,
     servers: Vec<McpServer>,
     system_prompt: Option<String>,
+    resume: Option<String>,
     events: mpsc::UnboundedSender<Event>,
     mut commands: mpsc::Receiver<Command>,
 ) -> Result<(), String> {
@@ -213,35 +216,55 @@ pub async fn run(
             // none (ACP v1 leaves it optional) simply works without it.
             let prompt = system_prompt
                 .map(|text| SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(text))]));
-            let session = match cx
-                .send_request(
-                    NewSessionRequest::new(cwd)
-                        .mcp_servers(servers)
-                        .system_prompt(prompt),
-                )
-                .block_task()
-                .await
-            {
-                Ok(session) => session,
-                Err(e) if e.code == ErrorCode::AUTH_REQUIRED => {
-                    let methods = init
-                        .auth_methods
-                        .iter()
-                        .map(|m| m.name().to_string())
-                        .collect();
-                    let _ = events.send(Event::NeedsSignIn { methods });
-                    let _ = events.send(Event::Closed);
-                    return Ok(());
+            // An earlier conversation is taken up again through session/load
+            // when the agent can; the agent replays it as updates first. An
+            // agent that can't, or a load that fails, starts afresh.
+            let mut resumed = false;
+            let loaded = match resume.filter(|_| init.agent_capabilities.load_session) {
+                Some(earlier) => {
+                    let request = LoadSessionRequest::new(earlier.clone(), cwd.clone())
+                        .mcp_servers(servers.clone());
+                    match cx.send_request(request).block_task().await {
+                        Ok(_) => {
+                            resumed = true;
+                            Some(earlier)
+                        }
+                        Err(e) if e.code == ErrorCode::AUTH_REQUIRED => {
+                            return auth_needed(&events, &init)
+                        }
+                        Err(_) => None,
+                    }
                 }
-                Err(e) => return Err(e),
+                None => None,
             };
-            let session_id = session.session_id.clone();
+            let session_id = match loaded {
+                Some(earlier) => agent_client_protocol::v1::schema::SessionId::from(earlier),
+                None => {
+                    let session = match cx
+                        .send_request(
+                            NewSessionRequest::new(cwd)
+                                .mcp_servers(servers)
+                                .system_prompt(prompt),
+                        )
+                        .block_task()
+                        .await
+                    {
+                        Ok(session) => session,
+                        Err(e) if e.code == ErrorCode::AUTH_REQUIRED => {
+                            return auth_needed(&events, &init)
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    session.session_id
+                }
+            };
             let _ = events.send(Event::Ready {
                 session_id: session_id.0.to_string(),
                 agent: init
                     .agent_info
                     .as_ref()
                     .map(|a| format!("{} {}", a.name, a.version)),
+                resumed,
             });
 
             let mut turn: Option<tokio::task::JoinHandle<()>> = None;
@@ -295,6 +318,21 @@ pub async fn run(
         })
         .await;
     outcome.map_err(|e| e.to_string())
+}
+
+/// The agent wants a sign-in first: say so in its words and end.
+fn auth_needed(
+    events: &mpsc::UnboundedSender<Event>,
+    init: &agent_client_protocol::v1::schema::InitializeResponse,
+) -> Result<(), agent_client_protocol::Error> {
+    let methods = init
+        .auth_methods
+        .iter()
+        .map(|m| m.name().to_string())
+        .collect();
+    let _ = events.send(Event::NeedsSignIn { methods });
+    let _ = events.send(Event::Closed);
+    Ok(())
 }
 
 /// The event for a session update the app shows; `None` for the ones it does not.

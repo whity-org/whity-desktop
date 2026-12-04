@@ -462,7 +462,8 @@ fn start_agent_session(
     sessions: tauri::State<'_, agents::Sessions>,
     agent: String,
     connection: String,
-) -> Result<String, String> {
+    thread: Option<String>,
+) -> Result<agents::Started, String> {
     let (_, _, persisted) = connections
         .workspace(&connection)
         .ok_or("not signed in to that workspace")?;
@@ -477,7 +478,7 @@ fn start_agent_session(
     let launch = agents::launch_for(&agent, &linker.env, &data)?;
     let server = whity_acp::WhityServer {
         command: executable,
-        args: vec!["mcp".into(), "--connection".into(), connection],
+        args: vec!["mcp".into(), "--connection".into(), connection.clone()],
     };
     agents::start(
         &app,
@@ -485,7 +486,108 @@ fn start_agent_session(
         launch,
         server,
         &data.join("agents").join("sessions"),
+        &agent,
+        &connection,
+        thread,
     )
+}
+
+/// The threads: the inbox, or everything kept.
+#[tauri::command]
+fn list_threads(
+    sessions: tauri::State<'_, agents::Sessions>,
+    all: bool,
+) -> Result<Vec<whity_threads::Thread>, String> {
+    let view = if all {
+        whity_threads::View::All
+    } else {
+        whity_threads::View::Inbox
+    };
+    sessions
+        .store
+        .lock()
+        .unwrap()
+        .list(view, whity_threads::now())
+}
+
+/// A thread's records after `after`, oldest first.
+#[tauri::command]
+fn thread_records(
+    sessions: tauri::State<'_, agents::Sessions>,
+    thread: String,
+    after: i64,
+) -> Result<Vec<whity_threads::Record>, String> {
+    sessions.store.lock().unwrap().records(&thread, after)
+}
+
+#[tauri::command]
+fn pin_thread(
+    sessions: tauri::State<'_, agents::Sessions>,
+    thread: String,
+    pinned: bool,
+) -> Result<(), String> {
+    sessions.store.lock().unwrap().set_pinned(&thread, pinned)
+}
+
+/// Hide a thread until `until` (seconds since the Unix epoch), or show it again with none.
+#[tauri::command]
+fn snooze_thread(
+    sessions: tauri::State<'_, agents::Sessions>,
+    thread: String,
+    until: Option<i64>,
+) -> Result<(), String> {
+    sessions.store.lock().unwrap().snooze(&thread, until)
+}
+
+#[tauri::command]
+fn settle_thread(
+    sessions: tauri::State<'_, agents::Sessions>,
+    thread: String,
+) -> Result<(), String> {
+    sessions.store.lock().unwrap().settle(&thread)
+}
+
+#[tauri::command]
+fn reopen_thread(
+    sessions: tauri::State<'_, agents::Sessions>,
+    thread: String,
+) -> Result<(), String> {
+    sessions.store.lock().unwrap().reopen(&thread)
+}
+
+#[tauri::command]
+fn rename_thread(
+    sessions: tauri::State<'_, agents::Sessions>,
+    thread: String,
+    title: String,
+) -> Result<(), String> {
+    sessions.store.lock().unwrap().rename(&thread, &title)
+}
+
+/// Threads whose prompts or answers contain the words.
+#[tauri::command]
+fn search_threads(
+    sessions: tauri::State<'_, agents::Sessions>,
+    query: String,
+) -> Result<Vec<whity_threads::Hit>, String> {
+    sessions.store.lock().unwrap().search(&query, 50)
+}
+
+/// A thread as plain text, for the person to keep or paste.
+#[tauri::command]
+fn export_thread(
+    sessions: tauri::State<'_, agents::Sessions>,
+    thread: String,
+) -> Result<String, String> {
+    sessions.store.lock().unwrap().export(&thread)
+}
+
+#[tauri::command]
+fn delete_thread(
+    sessions: tauri::State<'_, agents::Sessions>,
+    thread: String,
+) -> Result<(), String> {
+    sessions.store.lock().unwrap().delete(&thread)
 }
 
 /// The person's words for the next turn.
@@ -704,7 +806,9 @@ pub fn run() {
                 command_timeout: Duration::from_secs(60),
                 executable: own_executable(),
             });
-            app.manage(agents::Sessions::default());
+            app.manage(agents::Sessions::open(
+                &app.path().app_data_dir()?.join("threads.sqlite"),
+            )?);
             // The ACP registry is refreshed once a day, so the list of agents
             // beyond the three built in stays current.
             let registry_dir = app.path().app_data_dir()?;
@@ -758,6 +862,16 @@ pub fn run() {
             agent_cancel,
             agent_answer,
             close_agent_session,
+            list_threads,
+            thread_records,
+            pin_thread,
+            snooze_thread,
+            settle_thread,
+            reopen_thread,
+            rename_thread,
+            search_threads,
+            export_thread,
+            delete_thread,
             take_connect_link,
             set_tray_labels,
             get_start_at_login,

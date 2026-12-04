@@ -132,7 +132,8 @@ export function ChatPanel({ connections }: { connections: Connection[] }) {
     try {
       let id = session
       if (id === null) {
-        id = await startAgentSession(chosenAgent, chosenConnection)
+        const started = await startAgentSession(chosenAgent, chosenConnection)
+        id = started.session
         setSession(id)
         sessionRef.current = id
       }

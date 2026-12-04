@@ -32,6 +32,19 @@ against the keys pinned in the app first. With no key pinned nothing installs
 and the row says so. Runs after connecting, at every start, and on Sync
 plugins; the PHP host reloads when anything changed.
 
+## Threads with history
+
+Every conversation is a thread kept on this computer (`crates/threads`, ADR
+0002 decision 3): each prompt and each agent event is a numbered record in a
+SQLite file beside the app's data, so nothing is summarised away and a
+thread can be taken up again (the agent resumes its own session through
+`session/load` when it can, and the replayed history is shown but not
+written twice). The list is an inbox: running, waiting for the person, idle
+or settled; pinned first; a snoozed thread hides until its time; settled
+threads leave a week later. Search is full text over what was said, and a
+thread exports as plain text. The commands exist; the thread list in the
+window is the next step.
+
 ## Agents through one protocol
 
 Agents speak the Agent Client Protocol (ADR 0002, decision 1): `crates/acp`,
