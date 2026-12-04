@@ -81,7 +81,7 @@ export type ToolContent =
 
 /** What an agent session says, as Rust relays it (crates/acp), plus this app's own notices. */
 export type AgentEvent =
-  | { kind: "ready"; sessionId: string; agent: string | null }
+  | { kind: "ready"; sessionId: string; agent: string | null; resumed: boolean }
   | { kind: "needsSignIn"; methods: string[] }
   | { kind: "text"; text: string }
   | { kind: "thought"; text: string }
@@ -101,7 +101,14 @@ export interface AgentEnvelope {
 }
 
 export const listAgents = () => invoke<AgentInfo[]>("list_agents")
-export const startAgentSession = (agent: string, connection: string) => invoke<string>("start_agent_session", { agent, connection })
+/** A live session and the thread it writes to. */
+export interface Started {
+  session: string
+  thread: string
+}
+
+export const startAgentSession = (agent: string, connection: string, thread: string | null = null) =>
+  invoke<Started>("start_agent_session", { agent, connection, thread })
 export const agentPrompt = (session: string, text: string) => invoke<void>("agent_prompt", { session, text })
 export const agentCancel = (session: string) => invoke<void>("agent_cancel", { session })
 export const agentAnswer = (session: string, requestId: number, optionId: string | null) =>
@@ -109,6 +116,47 @@ export const agentAnswer = (session: string, requestId: number, optionId: string
 export const closeAgentSession = (session: string) => invoke<void>("close_agent_session", { session })
 /** Every session's events; the caller keeps the ones for its session. Returns the unlisten function. */
 export const onAgentEvent = (handler: (envelope: AgentEnvelope) => void) => listen<AgentEnvelope>("agent:event", (e) => handler(e.payload))
+
+/** A conversation kept on this computer (ADR 0002, decision 3). */
+export interface Thread {
+  id: string
+  connection: string
+  agent: string
+  title: string
+  state: "running" | "waiting" | "idle" | "settled"
+  pinned: boolean
+  snoozedUntil: number | null
+  createdAt: number
+  updatedAt: number
+  settledAt: number | null
+  agentSession: string | null
+  lastText: string | null
+}
+
+/** One record of a thread: a prompt (`kind: "prompt"`, `body.text`) or an agent event. */
+export interface ThreadRecord {
+  seq: number
+  at: number
+  kind: string
+  body: unknown
+}
+
+export interface ThreadHit {
+  thread: Thread
+  snippet: string
+}
+
+export const listThreads = (all = false) => invoke<Thread[]>("list_threads", { all })
+export const threadRecords = (thread: string, after = 0) => invoke<ThreadRecord[]>("thread_records", { thread, after })
+export const pinThread = (thread: string, pinned: boolean) => invoke<void>("pin_thread", { thread, pinned })
+export const snoozeThread = (thread: string, until: number | null) => invoke<void>("snooze_thread", { thread, until })
+export const settleThread = (thread: string) => invoke<void>("settle_thread", { thread })
+export const reopenThread = (thread: string) => invoke<void>("reopen_thread", { thread })
+export const renameThread = (thread: string, title: string) => invoke<void>("rename_thread", { thread, title })
+export const searchThreads = (query: string) => invoke<ThreadHit[]>("search_threads", { query })
+export const exportThread = (thread: string) => invoke<string>("export_thread", { thread })
+export const deleteThread = (thread: string) => invoke<void>("delete_thread", { thread })
+
 export const openApprovals = (connection: string) => invoke<void>("open_approvals", { connection })
 
 /** An agent the person has granted in a workspace. */

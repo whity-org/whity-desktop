@@ -5793,6 +5793,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "tiny_http",
  "tokio",
  "url",
@@ -5801,6 +5802,7 @@ dependencies = [
  "whity-php-host",
  "whity-plugins",
  "whity-sync",
+ "whity-threads",
 ]
 
 [[package]]
@@ -5854,6 +5856,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tiny_http",
+]
+
+[[package]]
+name = "whity-threads"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.8",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

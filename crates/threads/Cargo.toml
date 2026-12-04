@@ -1,0 +1,18 @@
+[package]
+name = "whity-threads"
+version = "0.1.0"
+description = "Threads with history for Whity Desktop: every prompt and every agent event kept as a record in SQLite, the list kept as an inbox (pinned, waiting, running, settled), search over what was said, and a plain-text export (ADR 0002, decision 3)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Bundled so the three targets build the same SQLite, with FTS5 for search.
+rusqlite = { version = "0.32", features = ["bundled"] }
+rand = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

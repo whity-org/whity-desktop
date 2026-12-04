@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 use whity_acp::{catalog, registry, AgentInfo, AgentLaunch, Command, Event, Locate, WhityServer};
+use whity_threads::Store;
 
 use crate::tools::Environment;
 
@@ -32,14 +33,41 @@ impl Locate for Environment {
     }
 }
 
-/// The sessions alive in this app, by id.
-#[derive(Default)]
+/// The sessions alive in this app, by id, and the threads store every one
+/// of them writes to (ADR 0002, decision 3).
 pub struct Sessions {
     next: AtomicU64,
     commands: Mutex<HashMap<String, mpsc::Sender<Command>>>,
+    /// Which thread a live session writes to.
+    threads_of: Mutex<HashMap<String, String>>,
+    pub store: Mutex<Store>,
+}
+
+/// What starting a conversation answers: the live session and its thread.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Started {
+    pub session: String,
+    pub thread: String,
 }
 
 impl Sessions {
+    pub fn open(store_path: &Path) -> Result<Self, String> {
+        let store = Store::open(store_path)?;
+        let _ = store.prune(whity_threads::now());
+        Ok(Self {
+            next: AtomicU64::new(0),
+            commands: Mutex::new(HashMap::new()),
+            threads_of: Mutex::new(HashMap::new()),
+            store: Mutex::new(store),
+        })
+    }
+
+    /// The thread a live session writes to.
+    pub fn thread_of(&self, session: &str) -> Option<String> {
+        self.threads_of.lock().unwrap().get(session).cloned()
+    }
+
     fn new_id(&self) -> String {
         format!("s{}", self.next.fetch_add(1, Ordering::Relaxed) + 1)
     }
@@ -145,14 +173,36 @@ pub fn is_whity_tool(name: Option<&str>, title: &str) -> bool {
 }
 
 /// Start a session: the agent as a subprocess in an empty directory, Whity's
-/// server as its only MCP server, events pumped to the window.
+/// server as its only MCP server, events pumped to the window and written to
+/// the thread. With `thread`, an earlier thread is taken up again: the agent
+/// resumes its own session when it can, and the replayed history is shown
+/// but not written twice.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     app: &AppHandle,
     sessions: &Sessions,
     launch: AgentLaunch,
     server: WhityServer,
     sessions_dir: &Path,
-) -> Result<String, String> {
+    agent_id: &str,
+    connection: &str,
+    thread: Option<String>,
+) -> Result<Started, String> {
+    let (thread_id, resume) = {
+        let store = sessions.store.lock().unwrap();
+        match thread {
+            Some(id) => {
+                let existing = store
+                    .get(&id)?
+                    .ok_or_else(|| "no such thread".to_string())?;
+                if existing.state == whity_threads::State::Settled {
+                    store.reopen(&id)?;
+                }
+                (id, existing.agent_session)
+            }
+            None => (store.create(connection, agent_id)?.id, None),
+        }
+    };
     let id = sessions.new_id();
     let cwd = sessions_dir.join(&id);
     std::fs::create_dir_all(&cwd)
@@ -164,10 +214,20 @@ pub fn start(
         .lock()
         .unwrap()
         .insert(id.clone(), command_tx.clone());
+    sessions
+        .threads_of
+        .lock()
+        .unwrap()
+        .insert(id.clone(), thread_id.clone());
 
     let session_id = id.clone();
     let app_handle = app.clone();
+    let pump_thread = thread_id.clone();
+    let resuming = resume.is_some();
     tauri::async_runtime::spawn(async move {
+        // While an earlier conversation is replayed, its events are already in
+        // the thread: shown, not written again.
+        let mut replaying = resuming;
         while let Some(event) = events.recv().await {
             let value = match &event {
                 Event::Permission {
@@ -192,6 +252,18 @@ pub fn start(
                 }
                 other => serde_json::to_value(other).unwrap_or(serde_json::Value::Null),
             };
+            if matches!(event, Event::Ready { .. }) {
+                replaying = false;
+            }
+            if !replaying {
+                if let Some(sessions) = app_handle.try_state::<Sessions>() {
+                    let _ = sessions
+                        .store
+                        .lock()
+                        .unwrap()
+                        .append_event(&pump_thread, &value);
+                }
+            }
             let _ = app_handle.emit(
                 "agent:event",
                 Envelope {
@@ -210,6 +282,7 @@ pub fn start(
             cwd.clone(),
             vec![server.mcp_server()],
             Some(BRIEFING.to_string()),
+            resume,
             event_tx,
             command_rx,
         )
@@ -225,13 +298,28 @@ pub fn start(
         }
         if let Some(sessions) = app_handle.try_state::<Sessions>() {
             sessions.commands.lock().unwrap().remove(&run_id);
+            sessions.threads_of.lock().unwrap().remove(&run_id);
         }
         let _ = std::fs::remove_dir_all(&cwd);
     });
-    Ok(id)
+    Ok(Started {
+        session: id,
+        thread: thread_id,
+    })
 }
 
+/// A command to a live session. The person's words go into the thread before
+/// the agent sees them.
 pub async fn send(sessions: &Sessions, session: &str, command: Command) -> Result<(), String> {
+    if let Command::Prompt(text) = &command {
+        if let Some(thread) = sessions.thread_of(session) {
+            sessions
+                .store
+                .lock()
+                .unwrap()
+                .append_prompt(&thread, text)?;
+        }
+    }
     sessions
         .sender(session)?
         .send(command)
@@ -256,8 +344,10 @@ mod tests {
 
     #[test]
     fn session_ids_are_fresh() {
-        let sessions = Sessions::default();
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::open(&dir.path().join("threads.sqlite")).unwrap();
         assert_ne!(sessions.new_id(), sessions.new_id());
         assert!(sessions.sender("nope").is_err());
+        assert!(sessions.thread_of("nope").is_none());
     }
 }

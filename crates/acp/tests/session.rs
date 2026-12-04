@@ -1,7 +1,8 @@
 //! The client against a fake agent that speaks ACP v1 in process: the session
 //! is made with Whity's server alone, text and tool calls arrive as events, a
-//! permission request waits for the app's answer, cancel ends a turn, and an
-//! agent that wants a sign-in says so.
+//! permission request waits for the app's answer, cancel ends a turn, an
+//! agent that wants a sign-in says so, and an earlier conversation is taken
+//! up again with its history replayed first.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -9,10 +10,11 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodAgent, CancelNotification, ContentBlock, ContentChunk,
-    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason, TextContent,
-    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionNotification,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Channel, Error};
 use tokio::sync::mpsc;
@@ -25,15 +27,17 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 struct Seen {
     mcp_servers: Vec<serde_json::Value>,
     cancelled: bool,
+    loaded: Option<String>,
 }
 
-/// A fake agent: answers initialize and session/new, and on a prompt streams a
-/// text chunk, a tool call, asks permission for it, and ends the turn with the
-/// answer in the tool call's output.
+/// A fake agent: answers initialize, session/new and session/load, and on a
+/// prompt streams a text chunk, a tool call, asks permission for it, and ends
+/// the turn with the answer in the tool call's output.
 fn start_fake_agent(seen: Arc<Mutex<Seen>>, needs_sign_in: bool) -> Channel {
     let (ours, theirs) = Channel::duplex();
     let seen_sessions = seen.clone();
     let seen_cancel = seen.clone();
+    let seen_load = seen.clone();
     tokio::spawn(async move {
         let _ = Agent
             .v1()
@@ -41,9 +45,11 @@ fn start_fake_agent(seen: Arc<Mutex<Seen>>, needs_sign_in: bool) -> Channel {
             .on_receive_request(
                 async move |request: InitializeRequest, responder, _cx| {
                     let mut response = InitializeResponse::new(request.protocol_version)
-                        .agent_capabilities(AgentCapabilities::new());
+                        .agent_capabilities(AgentCapabilities::new().load_session(true));
                     if needs_sign_in {
-                        response = response.auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new("login", "Sign in with the CLI"))]);
+                        response = response.auth_methods(vec![AuthMethod::Agent(
+                            AuthMethodAgent::new("login", "Sign in with the CLI"),
+                        )]);
                     }
                     responder.respond(response)
                 },
@@ -60,6 +66,20 @@ fn start_fake_agent(seen: Arc<Mutex<Seen>>, needs_sign_in: bool) -> Channel {
                         return responder.respond_with_result(Err(Error::auth_required()));
                     }
                     responder.respond(NewSessionResponse::new("sess-1"))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: LoadSessionRequest, responder, cx| {
+                    // The earlier conversation comes back as updates, then the answer.
+                    seen_load.lock().unwrap().loaded = Some(request.session_id.0.to_string());
+                    let _ = cx.send_notification(SessionNotification::new(
+                        request.session_id.clone(),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                            TextContent::new("Earlier: You said: hello"),
+                        ))),
+                    ));
+                    responder.respond(LoadSessionResponse::new())
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -93,11 +113,17 @@ fn start_fake_agent(seen: Arc<Mutex<Seen>>, needs_sign_in: bool) -> Channel {
                             .kind(ToolKind::Read)
                             .status(ToolCallStatus::Pending)
                             .raw_input(serde_json::json!({"operation": "contacts.find"}));
-                        let _ = cx.send_notification(SessionNotification::new(sid.clone(), SessionUpdate::ToolCall(call)));
+                        let _ = cx.send_notification(SessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::ToolCall(call),
+                        ));
                         let asked = cx
                             .send_request(RequestPermissionRequest::new(
                                 sid.clone(),
-                                ToolCallUpdate::new("call-1", ToolCallUpdateFields::new().title("Look up the customer")),
+                                ToolCallUpdate::new(
+                                    "call-1",
+                                    ToolCallUpdateFields::new().title("Look up the customer"),
+                                ),
                                 vec![
                                     PermissionOption::new("yes", "Allow", PermissionOptionKind::AllowOnce),
                                     PermissionOption::new("no", "Refuse", PermissionOptionKind::RejectOnce),
@@ -107,7 +133,11 @@ fn start_fake_agent(seen: Arc<Mutex<Seen>>, needs_sign_in: bool) -> Channel {
                             .await;
                         let allowed = matches!(asked, Ok(r) if matches!(&r.outcome, RequestPermissionOutcome::Selected(s) if s.option_id.0.as_ref() == "yes"));
                         let fields = ToolCallUpdateFields::new()
-                            .status(if allowed { ToolCallStatus::Completed } else { ToolCallStatus::Failed })
+                            .status(if allowed {
+                                ToolCallStatus::Completed
+                            } else {
+                                ToolCallStatus::Failed
+                            })
                             .raw_output(serde_json::json!({"allowed": allowed}));
                         let _ = cx.send_notification(SessionNotification::new(
                             sid,
@@ -133,6 +163,10 @@ struct Harness {
 }
 
 fn start(needs_sign_in: bool) -> Harness {
+    start_with(needs_sign_in, None)
+}
+
+fn start_with(needs_sign_in: bool, resume: Option<&str>) -> Harness {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let transport = start_fake_agent(seen.clone(), needs_sign_in);
     let (event_tx, events) = mpsc::unbounded_channel();
@@ -146,6 +180,7 @@ fn start(needs_sign_in: bool) -> Harness {
         PathBuf::from("/work"),
         vec![server.mcp_server()],
         Some("Use whity tools.".to_string()),
+        resume.map(str::to_string),
         event_tx,
         command_rx,
     ));
@@ -182,7 +217,7 @@ async fn a_turn_streams_text_a_tool_call_and_waits_for_the_persons_answer() {
     let mut h = start(false);
     let ready = next(&mut h.events).await;
     assert!(
-        matches!(ready, Event::Ready { ref session_id, .. } if session_id == "sess-1"),
+        matches!(ready, Event::Ready { ref session_id, resumed: false, .. } if session_id == "sess-1"),
         "{ready:?}"
     );
     {
@@ -315,4 +350,28 @@ async fn an_agent_that_needs_a_sign_in_says_so_and_the_session_ends() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn an_earlier_conversation_is_taken_up_again_and_replayed_first() {
+    let mut h = start_with(false, Some("sess-old"));
+    let replay = next(&mut h.events).await;
+    assert_eq!(
+        replay,
+        Event::Text {
+            text: "Earlier: You said: hello".into()
+        },
+        "history comes before ready"
+    );
+    let ready = next(&mut h.events).await;
+    assert!(
+        matches!(ready, Event::Ready { ref session_id, resumed: true, .. } if session_id == "sess-old"),
+        "{ready:?}"
+    );
+    assert_eq!(h.seen.lock().unwrap().loaded.as_deref(), Some("sess-old"));
+    h.commands.send(Command::Close).await.unwrap();
+    assert_eq!(
+        until(&mut h.events, |e| matches!(e, Event::Closed)).await,
+        Event::Closed
+    );
 }
